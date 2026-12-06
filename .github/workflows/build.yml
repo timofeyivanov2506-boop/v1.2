@@ -1,0 +1,123 @@
+# v1.2.0: verify package, version and bundled model before uploading APK.
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      signed_apk:
+        description: Build APK signed with the existing distribution key
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  debug:
+    if: github.event_name != 'workflow_dispatch' || !inputs.signed_apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Fetch bundled YAMNet
+        run: bash scripts/fetch-yamnet.sh
+      - name: Build debug APK and run unit tests
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify debug APK version and model
+        run: bash scripts/verify-apk.sh app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Klipper-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  signed:
+    if: github.event_name == 'workflow_dispatch' && inputs.signed_apk && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: klipper-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Fetch bundled YAMNet
+        run: bash scripts/fetch-yamnet.sh
+      - name: Build unsigned release APK
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
+      - name: Sign and verify APK
+        env:
+          KLIPPER_KEYSTORE_B64: ${{ secrets.KLIPPER_KEYSTORE_B64 }}
+          KLIPPER_STORE_PASSWORD: ${{ secrets.KLIPPER_STORE_PASSWORD }}
+          KLIPPER_KEY_ALIAS: ${{ secrets.KLIPPER_KEY_ALIAS }}
+          KLIPPER_KEY_PASSWORD: ${{ secrets.KLIPPER_KEY_PASSWORD }}
+          KLIPPER_CERT_SHA256: ${{ vars.KLIPPER_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${KLIPPER_KEYSTORE_B64:?Missing keystore secret}"
+          : "${KLIPPER_STORE_PASSWORD:?Missing store password secret}"
+          : "${KLIPPER_KEY_ALIAS:?Missing key alias secret}"
+          : "${KLIPPER_KEY_PASSWORD:?Missing key password secret}"
+          : "${KLIPPER_CERT_SHA256:?Missing expected certificate SHA-256}"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK not found}}"
+          signer="$sdk/build-tools/35.0.0/apksigner"
+          aligner="$sdk/build-tools/35.0.0/zipalign"
+          if [[ ! -x "$signer" || ! -x "$aligner" ]]; then
+            echo 'Android Build Tools 35.0.0 are missing from the SDK.' >&2
+            exit 1
+          fi
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/klipper-sign.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$KLIPPER_KEYSTORE_B64" | base64 --decode > "$tmp/klipper.keystore"
+          unset KLIPPER_KEYSTORE_B64
+          "$aligner" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$tmp/aligned.apk"
+          "$signer" sign --ks "$tmp/klipper.keystore" --ks-key-alias "$KLIPPER_KEY_ALIAS" \
+            --ks-pass env:KLIPPER_STORE_PASSWORD --key-pass env:KLIPPER_KEY_PASSWORD \
+            --out Klipper.apk "$tmp/aligned.apk"
+          "$aligner" -c -P 16 4 Klipper.apk
+          "$signer" verify --verbose --print-certs Klipper.apk > "$tmp/cert.txt"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$tmp/cert.txt")
+          expected=$(printf '%s' "$KLIPPER_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo 'APK signing certificate does not match the expected SHA-256.' >&2
+            exit 1
+          fi
+          bash scripts/verify-apk.sh Klipper.apk
+          sha256sum Klipper.apk > Klipper.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Klipper-signed-apk
+          path: |
+            Klipper.apk
+            Klipper.apk.sha256
+          if-no-files-found: error
