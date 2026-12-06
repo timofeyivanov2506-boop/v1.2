@@ -1,5 +1,6 @@
 package com.klipper.app.analysis
 
+import com.klipper.app.model.PeakPosition
 import com.klipper.app.model.Settings
 import com.klipper.app.model.Signal
 import com.klipper.app.model.Word
@@ -34,7 +35,7 @@ class MomentFinderTest {
     @Test fun placementNearStartRetainsContext() {
         val l = MomentFinder.Layers(210)
         l.motion[100] = 0.9
-        fun pick(near: Boolean) = MomentFinder.rank(l, Settings(peakNearStart = near), 200.0,
+        fun pick(near: Boolean) = MomentFinder.rank(l, Settings(peakPosition = if (near) PeakPosition.START else PeakPosition.CENTER), 200.0,
             setOf(Signal.MOTION), emptyList(), 1).single()
         val center = pick(false)
         val early = pick(true)
